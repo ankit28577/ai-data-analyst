@@ -26,7 +26,10 @@ def get_api_key():
 # Data loading and cleaning
 # ------------------------------------------------------------------
 @st.cache_data
-def load_csv(file):
+def load_data(file):
+    """Read an uploaded CSV or Excel (.xlsx) file into a DataFrame."""
+    if file.name.lower().endswith(".xlsx"):
+        return pd.read_excel(file, sheet_name=0)
     return pd.read_csv(file)
 
 
@@ -135,11 +138,11 @@ def rule_based_answer(df, question):
 # User interface
 # ------------------------------------------------------------------
 st.title("📊 DataMind AI - AI Data Analyst")
-st.caption("Upload a CSV file, explore it, visualise it and ask questions in plain English.")
+st.caption("Upload a CSV or Excel file, explore it, visualise it and ask questions in plain English.")
 
 with st.sidebar:
     st.header("1. Upload data")
-    file = st.file_uploader("Choose a CSV file", type=["csv"])
+    file = st.file_uploader("Choose a CSV or Excel file", type=["csv", "xlsx"])
     st.header("2. Cleaning options")
     do_dup = st.checkbox("Remove duplicate rows", value=True)
     do_fill = st.checkbox("Fill missing values", value=True)
@@ -147,10 +150,14 @@ with st.sidebar:
     st.caption("AI model: " + MODEL)
 
 if file is None:
-    st.info("Upload a CSV file from the sidebar to begin (for example, sales.csv).")
+    st.info("Upload a CSV or Excel file from the sidebar to begin (for example, sales.csv).")
     st.stop()
 
-raw = load_csv(file)
+try:
+    raw = load_data(file)
+except Exception as e:
+    st.error(f"Could not read this file: {e}")
+    st.stop()
 df, clean_report = clean_data(raw, do_dup, do_fill)
 info = dataset_overview(df)
 
