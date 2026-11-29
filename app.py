@@ -1,6 +1,8 @@
 import io
 import os
 import re
+import time
+import hmac
 import html
 import json
 import warnings
@@ -25,6 +27,7 @@ API_URL = "https://api.groq.com/openai/v1/chat/completions"
 MODEL = os.getenv("LLM_MODEL", "openai/gpt-oss-20b")
 ACCENTS = {"Teal": ("#0d9488", "#115e59"), "Blue": ("#2563eb", "#1e3a8a"),
            "Purple": ("#7c3aed", "#4c1d95"), "Orange": ("#ea580c", "#9a3412")}
+FILL_METHODS = ["Median / most frequent", "Mean / most frequent", "Zero / Unknown", "Drop rows with missing values", "Do not fill"]
 VALUE_HINTS = ["sales", "revenue", "amount", "total", "profit", "price", "cost", "value", "income"]
 
 CSS = """
@@ -52,30 +55,52 @@ div[data-baseweb="tab-highlight"] {background-color: __A__ !important;}
 # Data loading and cleaning
 # ------------------------------------------------------------------
 @st.cache_data
-def load_data(data, name):
+def excel_sheets(data):
+    """Names of all sheets in an Excel file."""
+    try:
+        return pd.ExcelFile(io.BytesIO(data)).sheet_names
+    except Exception:
+        return []
+
+
+@st.cache_data
+def load_data(data, name, sheet=None):
     """Read CSV or Excel (.xlsx) bytes into a DataFrame."""
     buf = io.BytesIO(data)
     if name.lower().endswith(".xlsx"):
-        return pd.read_excel(buf, sheet_name=0)
+        return pd.read_excel(buf, sheet_name=sheet if sheet else 0)
     return pd.read_csv(buf)
 
 
-def clean_data(df, drop_duplicates=True, fill_missing=True):
+def clean_data(df, drop_duplicates=True, fill_method="Median / most frequent", drop_cols=None):
     df = df.copy()
-    report = {"rows_before": len(df), "duplicates_removed": 0, "missing_filled": 0}
+    report = {"rows_before": len(df), "columns_dropped": 0, "duplicates_removed": 0,
+              "missing_found": 0, "missing_method": fill_method, "rows_after": 0}
+    if drop_cols:
+        keep = [c for c in df.columns if c not in drop_cols]
+        report["columns_dropped"] = df.shape[1] - len(keep)
+        df = df[keep]
     if drop_duplicates:
         before = len(df)
         df = df.drop_duplicates()
         report["duplicates_removed"] = before - len(df)
-    if fill_missing:
-        report["missing_filled"] = int(df.isnull().sum().sum())
+    report["missing_found"] = int(df.isnull().sum().sum())
+    if fill_method == "Drop rows with missing values":
+        df = df.dropna()
+    elif fill_method != "Do not fill":
         for col in df.columns:
             if df[col].isnull().any():
                 if pd.api.types.is_numeric_dtype(df[col]):
-                    df[col] = df[col].fillna(df[col].median())
+                    if fill_method.startswith("Median"):
+                        df[col] = df[col].fillna(df[col].median())
+                    elif fill_method.startswith("Mean"):
+                        df[col] = df[col].fillna(df[col].mean())
+                    else:
+                        df[col] = df[col].fillna(0)
                 else:
                     mode = df[col].mode()
-                    df[col] = df[col].fillna(mode[0] if len(mode) else "Unknown")
+                    fill = "Unknown" if fill_method.startswith("Zero") or not len(mode) else mode[0]
+                    df[col] = df[col].fillna(fill)
     report["rows_after"] = len(df)
     return df, report
 
@@ -137,6 +162,81 @@ def detect_columns(df):
     return {"value": value, "date": date, "cats": cats, "num": num}
 
 
+def monthly_series(df, date, value):
+    """Monthly totals of `value`; the last month is dropped if it is incomplete."""
+    tmp = pd.DataFrame({"d": parse_dates(df[date]), "v": df[value]}).dropna()
+    if len(tmp) <= 3:
+        return None, ""
+    monthly = tmp.set_index("d")["v"].resample("MS").sum()
+    last, note = tmp["d"].max(), ""
+    if len(monthly) >= 4 and last.day < last.days_in_month:
+        monthly = monthly.iloc[:-1]
+        note = " (the latest incomplete month is excluded)"
+    return (monthly if len(monthly) >= 3 else None), note
+
+
+def forecast_series(monthly, steps):
+    """Straight-line (linear regression) trend forecast for the next `steps` months."""
+    x = np.arange(len(monthly))
+    slope, intercept = np.polyfit(x, monthly.values, 1)
+    fitted = slope * x + intercept
+    ss_res = ((monthly.values - fitted) ** 2).sum()
+    ss_tot = ((monthly.values - monthly.values.mean()) ** 2).sum()
+    r2 = 1 - ss_res / ss_tot if ss_tot else 0.0
+    idx = pd.date_range(monthly.index[-1] + pd.offsets.MonthBegin(1), periods=steps, freq="MS")
+    pred = slope * np.arange(len(monthly), len(monthly) + steps) + intercept
+    if monthly.min() >= 0:
+        pred = np.maximum(pred, 0)
+    return pd.Series(pred, index=idx), r2, slope
+
+
+def detect_anomalies(df, cols, method="IQR", z=3.0):
+    """Flag unusual values using the IQR rule or the Z-score rule."""
+    flags = pd.DataFrame(False, index=df.index, columns=cols)
+    for c in cols:
+        s = df[c]
+        if method == "IQR":
+            q1, q3 = s.quantile(0.25), s.quantile(0.75)
+            iqr = q3 - q1
+            flags[c] = (s < q1 - 1.5 * iqr) | (s > q3 + 1.5 * iqr)
+        else:
+            sd = s.std()
+            flags[c] = ((s - s.mean()).abs() > z * sd) if sd and sd > 0 else False
+    any_flag = flags.any(axis=1)
+    out = df[any_flag].copy()
+    labels = [", ".join(np.array(cols)[row]) for row in flags[any_flag].values]
+    out.insert(0, "flagged_columns", labels)
+    return out, flags
+
+
+def pct_change(a, b):
+    return round((b - a) / abs(a) * 100, 1) if a else np.nan
+
+
+def compare_frames(a, b):
+    """Compare two cleaned DataFrames: numeric columns and category totals."""
+    rows = []
+    common = [c for c in a.select_dtypes(include=np.number).columns
+              if c in b.columns and pd.api.types.is_numeric_dtype(b[c])]
+    for c in common:
+        rows.append({"column": c, "mean A": round(a[c].mean(), 2), "mean B": round(b[c].mean(), 2),
+                     "mean change %": pct_change(a[c].mean(), b[c].mean()),
+                     "total A": round(a[c].sum(), 2), "total B": round(b[c].sum(), 2),
+                     "total change %": pct_change(a[c].sum(), b[c].sum())})
+    cols_a = detect_columns(a)
+    value = cols_a["value"] if cols_a["value"] in common else None
+    cat = next((c for c in cols_a["cats"] if c in b.columns), None)
+    cat_table = None
+    if value and cat:
+        ga, gb = a.groupby(cat)[value].sum(), b.groupby(cat)[value].sum()
+        cat_table = pd.DataFrame({"A": ga, "B": gb}).fillna(0)
+        cat_table["change %"] = [pct_change(x, y) for x, y in zip(cat_table["A"], cat_table["B"])]
+        cat_table = cat_table.sort_values("A", ascending=False)
+    return {"numeric": pd.DataFrame(rows), "value": value, "cat": cat, "cat_table": cat_table,
+            "only_a": [c for c in a.columns if c not in b.columns],
+            "only_b": [c for c in b.columns if c not in a.columns]}
+
+
 def generate_insights(df, report):
     cols = detect_columns(df)
     value, date, cats, num = cols["value"], cols["date"], cols["cats"], cols["num"]
@@ -158,23 +258,17 @@ def generate_insights(df, report):
             if cat == cats[0]:
                 cards.append((f"Top {cat}", str(g.index[0])))
         if date is not None:
-            tmp = pd.DataFrame({"d": parse_dates(df[date]), "v": s}).dropna()
-            if len(tmp) > 3:
-                monthly = tmp.set_index("d")["v"].resample("MS").sum()
-                last, note = tmp["d"].max(), ""
-                if len(monthly) >= 4 and last.day < last.days_in_month:
-                    monthly = monthly.iloc[:-1]
-                    note = " (the latest incomplete month is excluded)"
-                if len(monthly) >= 3:
-                    trend = monthly
-                    best, worst = monthly.idxmax(), monthly.idxmin()
-                    n = len(monthly)
-                    slope = np.polyfit(range(n), monthly.values, 1)[0]
-                    change = slope * (n - 1) / monthly.mean() if monthly.mean() else 0
-                    word = "an upward" if change > 0.1 else "a downward" if change < -0.1 else "a fairly stable"
-                    bullets.append(f"Monthly {value} shows {word} trend{note}. The best month is {best:%b %Y} "
-                                   f"({monthly[best]:,.0f}) and the weakest is {worst:%b %Y} ({monthly[worst]:,.0f}).")
-                    cards.append(("Best month", f"{best:%b %Y}"))
+            monthly, note = monthly_series(df, date, value)
+            if monthly is not None:
+                trend = monthly
+                best, worst = monthly.idxmax(), monthly.idxmin()
+                n = len(monthly)
+                slope = np.polyfit(range(n), monthly.values, 1)[0]
+                change = slope * (n - 1) / monthly.mean() if monthly.mean() else 0
+                word = "an upward" if change > 0.1 else "a downward" if change < -0.1 else "a fairly stable"
+                bullets.append(f"Monthly {value} shows {word} trend{note}. The best month is {best:%b %Y} "
+                               f"({monthly[best]:,.0f}) and the weakest is {worst:%b %Y} ({monthly[worst]:,.0f}).")
+                cards.append(("Best month", f"{best:%b %Y}"))
     else:
         for cat in cats[:2]:
             vc = df[cat].value_counts()
@@ -202,7 +296,7 @@ def generate_insights(df, report):
         else:
             bullets.append(f"No unusual {value} values were found using the IQR method.")
     bullets.append(f"Data quality: {report['duplicates_removed']} duplicate rows were removed and "
-                   f"{report['missing_filled']} missing values were filled automatically.")
+                   f"{report['missing_found']} missing values were found (handled by: {report['missing_method']}).")
     return {"cols": cols, "cards": cards, "bullets": bullets, "tables": tables, "trend": trend}
 
 
@@ -231,6 +325,18 @@ def draw_line(ax, series, title, color):
     ax.set_xticks(range(len(series)))
     ax.set_xticklabels([f"{d:%b %Y}" for d in series.index], rotation=35, ha="right")
     style_ax(ax, title)
+
+
+def draw_forecast(ax, monthly, future, title, color):
+    n = len(monthly)
+    ax.plot(range(n), monthly.values, marker="o", color=color, linewidth=2, label="Actual")
+    ax.plot([n - 1] + list(range(n, n + len(future))), [monthly.values[-1]] + list(future.values),
+            marker="o", linestyle="--", color="#dc2626", linewidth=2, label="Forecast")
+    labels = [f"{d:%b %Y}" for d in list(monthly.index) + list(future.index)]
+    ax.set_xticks(range(len(labels)))
+    ax.set_xticklabels(labels, rotation=35, ha="right")
+    style_ax(ax, title)
+    ax.legend(frameon=False)
 
 
 def draw_hist(ax, values, title, color):
@@ -265,8 +371,12 @@ def build_excel(df, ins, report):
         df.describe().T.round(2).to_excel(writer, sheet_name="Statistics")
         pd.DataFrame({"Key insights": ins["bullets"]}).to_excel(writer, sheet_name="Insights", index=False)
         writer.sheets["Insights"].column_dimensions["A"].width = 130
-        pd.DataFrame({"Item": list(report.keys()), "Value": list(report.values())}).to_excel(
+        pd.DataFrame({"Item": list(report.keys()), "Value": [str(v) for v in report.values()]}).to_excel(
             writer, sheet_name="Cleaning Report", index=False)
+        if ins["cols"]["value"]:
+            out, _ = detect_anomalies(df, [ins["cols"]["value"]])
+            if len(out):
+                out.to_excel(writer, sheet_name="Anomalies", index=False)
         for cat, g in ins["tables"].items():
             name = re.sub(r"[\[\]:*?/\\]", "", f"By {cat}")[:31]
             g.rename("Total" if ins["cols"]["value"] else "Count").to_frame().to_excel(writer, sheet_name=name)
@@ -304,7 +414,7 @@ def build_pdf(df, ins, info, report, accent):
         put("Dataset summary", 13, True, 0.032, accent)
         for t in [f"Rows: {info['rows']:,}    Columns: {info['columns']}",
                   f"Numeric columns: {len(info['numeric'])}    Text columns: {len(info['categorical'])}",
-                  f"Duplicate rows removed: {report['duplicates_removed']}    Missing values filled: {report['missing_filled']}"]:
+                  f"Duplicate rows removed: {report['duplicates_removed']}    Missing values found: {report['missing_found']}"]:
             put(t)
         state["y"] -= 0.015
         put("Key insights", 13, True, 0.032, accent)
@@ -385,12 +495,16 @@ def call_llm(messages):
         return None, str(e)
 
 
-def ask_ai(df, question):
-    return call_llm([
+def ask_ai(df, question, history=None):
+    messages = [
         {"role": "system", "content": "You are a careful data analyst. Answer using only the dataset summary given. "
                                       "Be concise, give numbers, and say so if the data is not enough."},
-        {"role": "user", "content": f"Dataset summary:\n{build_context(df)}\n\nQuestion: {question}"},
-    ])
+        {"role": "user", "content": f"Dataset summary:\n{build_context(df)}"},
+        {"role": "assistant", "content": "Understood. Ask your question."}]
+    for q, a, _ in (history or [])[-4:]:
+        messages += [{"role": "user", "content": q}, {"role": "assistant", "content": a}]
+    messages.append({"role": "user", "content": question})
+    return call_llm(messages)
 
 
 def ai_summary(ins):
@@ -401,9 +515,16 @@ def ai_summary(ins):
     ])
 
 
-def rule_based_answer(df, question):
+def rule_based_answer(df, question, ins=None):
     """Fallback used when the AI service is unavailable."""
     q = question.lower()
+    if ins:
+        for cat, g in ins["tables"].items():
+            if cat.lower() in q or cat.lower() + "s" in q:
+                if any(w in q for w in ("highest", "top", "best", "most", "max")):
+                    return f"Top {cat}: {g.index[0]} ({g.iloc[0]:,.0f})"
+                if any(w in q for w in ("lowest", "weakest", "worst", "least", "min")):
+                    return f"Lowest {cat}: {g.index[-1]} ({g.iloc[-1]:,.0f})"
     num = df.select_dtypes(include=np.number).columns
     for col in df.columns:
         if col.lower() in q:
@@ -425,30 +546,79 @@ def rule_based_answer(df, question):
 
 
 # ------------------------------------------------------------------
+# Login
+# ------------------------------------------------------------------
+def get_users():
+    """Users are stored in Streamlit Secrets: [users] name = "password"."""
+    try:
+        return {str(k): str(v) for k, v in dict(st.secrets["users"]).items()}
+    except Exception:
+        return {}
+
+
+def inject_css(accent, dark):
+    st.markdown(CSS.replace("__A__", accent).replace("__B__", dark), unsafe_allow_html=True)
+
+
+def login_gate():
+    users = get_users()
+    if not users:
+        return "guest"
+    if st.session_state.get("user"):
+        return st.session_state["user"]
+    inject_css(*ACCENTS["Teal"])
+    st.markdown('<div class="hero"><h1>📊 DataMind AI</h1><p>Please sign in to use the AI Data Analyst.</p></div>',
+                unsafe_allow_html=True)
+    left, mid, right = st.columns([1, 2, 1])
+    with mid:
+        with st.form("login_form"):
+            username = st.text_input("Username")
+            password = st.text_input("Password", type="password")
+            submitted = st.form_submit_button("Sign in")
+        if submitted:
+            if st.session_state.get("fails", 0) >= 5:
+                st.error("Too many failed attempts. Please refresh the page and try again.")
+            elif username in users and hmac.compare_digest(users[username].encode(), password.encode()):
+                st.session_state["user"] = username
+                st.session_state["fails"] = 0
+                st.rerun()
+            else:
+                st.session_state["fails"] = st.session_state.get("fails", 0) + 1
+                time.sleep(1)
+                st.error("Incorrect username or password.")
+    st.stop()
+
+
+# ------------------------------------------------------------------
 # User interface
 # ------------------------------------------------------------------
+inject_css(*ACCENTS["Teal"])
+user = login_gate()
+
 with st.sidebar:
+    if user != "guest":
+        st.caption(f"Signed in as **{user}**")
+        if st.button("Log out"):
+            st.session_state.pop("user", None)
+            st.rerun()
     st.header("1. Upload data")
     file = st.file_uploader("Choose a CSV or Excel file", type=["csv", "xlsx"])
-    st.header("2. Cleaning options")
-    do_dup = st.checkbox("Remove duplicate rows", value=True)
-    do_fill = st.checkbox("Fill missing values", value=True)
-    st.header("3. Appearance")
+    data, name, sheet = None, None, None
+    if file is not None:
+        data, name = file.getvalue(), file.name
+    elif st.session_state.get("use_sample") and os.path.exists("sales.csv"):
+        with open("sales.csv", "rb") as f:
+            data, name = f.read(), "sales.csv"
+    if data is not None and name.lower().endswith(".xlsx"):
+        sheets = excel_sheets(data)
+        if len(sheets) > 1:
+            sheet = st.selectbox("Excel sheet", sheets)
+    st.header("2. Appearance")
     accent_name = st.selectbox("Accent colour", list(ACCENTS))
     st.caption("Tip: switch Light / Dark mode from the top-right menu (⋮) → Settings → Theme.")
-    st.markdown("---")
-    st.caption("AI model: " + MODEL)
 
 ACC, ACC_DARK = ACCENTS[accent_name]
-st.markdown(CSS.replace("__A__", ACC).replace("__B__", ACC_DARK), unsafe_allow_html=True)
-
-if file is not None:
-    data, name = file.getvalue(), file.name
-elif st.session_state.get("use_sample") and os.path.exists("sales.csv"):
-    with open("sales.csv", "rb") as f:
-        data, name = f.read(), "sales.csv"
-else:
-    data, name = None, None
+inject_css(ACC, ACC_DARK)
 
 badge = f'<span class="badge">📄 {html.escape(name)}</span>' if name else ""
 st.markdown(f'<div class="hero"><h1>📊 DataMind AI</h1>'
@@ -458,8 +628,8 @@ st.markdown(f'<div class="hero"><h1>📊 DataMind AI</h1>'
 if data is None:
     c1, c2, c3 = st.columns(3)
     c1.markdown('<div class="card"><h4>1. Upload</h4>Upload any CSV or Excel file from the sidebar.</div>', unsafe_allow_html=True)
-    c2.markdown('<div class="card"><h4>2. Explore</h4>Automatic cleaning, statistics, insights and charts.</div>', unsafe_allow_html=True)
-    c3.markdown('<div class="card"><h4>3. Ask AI</h4>Ask questions in plain English and download a report.</div>', unsafe_allow_html=True)
+    c2.markdown('<div class="card"><h4>2. Explore</h4>Cleaning, filters, insights, forecast and anomaly detection.</div>', unsafe_allow_html=True)
+    c3.markdown('<div class="card"><h4>3. Ask AI</h4>Chat with your data and download a PDF or Excel report.</div>', unsafe_allow_html=True)
     st.write("")
     if st.button("Try with sample sales data"):
         st.session_state["use_sample"] = True
@@ -467,21 +637,56 @@ if data is None:
     st.stop()
 
 try:
-    raw = load_data(data, name)
+    raw = load_data(data, name, sheet)
 except Exception as e:
     st.error(f"Could not read this file: {e}")
     st.stop()
 
-df, clean_report = clean_data(raw, do_dup, do_fill)
-info = dataset_overview(df)
-ins = generate_insights(df, clean_report)
+with st.sidebar:
+    st.header("3. Cleaning options")
+    do_dup = st.checkbox("Remove duplicate rows", value=True)
+    fill_method = st.selectbox("Missing values", FILL_METHODS)
+    drop_cols = st.multiselect("Drop columns", list(raw.columns))
 
-tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs(
-    ["Overview", "Insights", "Statistics", "Visualisation", "Ask AI", "Download"])
+df, clean_report = clean_data(raw, do_dup, fill_method, drop_cols)
+if df.empty:
+    st.error("No rows are left after cleaning. Change the cleaning options in the sidebar.")
+    st.stop()
+
+# --- Filters (apply to every tab except Compare) -------------------
+cols0 = detect_columns(df)
+dff = df
+with st.sidebar:
+    st.header("4. Filters")
+    if cols0["date"]:
+        dates = parse_dates(df[cols0["date"]])
+        if dates.notna().any():
+            lo, hi = dates.min().date(), dates.max().date()
+            rng = st.date_input("Date range", (lo, hi), min_value=lo, max_value=hi)
+            if isinstance(rng, (tuple, list)) and len(rng) == 2:
+                dff = dff[(dates >= pd.Timestamp(rng[0])) & (dates <= pd.Timestamp(rng[1]))]
+    for cat in cols0["cats"][:2]:
+        options = sorted(df[cat].astype(str).unique())
+        chosen = st.multiselect(cat, options, default=options)
+        if chosen and len(chosen) < len(options):
+            dff = dff[dff[cat].astype(str).isin(chosen)]
+    st.caption(f"Showing {len(dff):,} of {len(df):,} rows")
+    st.markdown("---")
+    st.caption("AI model: " + MODEL)
+
+if dff.empty:
+    st.warning("No rows match the selected filters. Change the filters in the sidebar.")
+    st.stop()
+
+info = dataset_overview(dff)
+ins = generate_insights(dff, clean_report)
+
+tabs = st.tabs(["Overview", "Insights", "Statistics", "Visualisation", "Forecast", "Anomalies",
+                "Compare", "Ask AI", "Download"])
+tab_over, tab_ins, tab_stat, tab_viz, tab_fc, tab_anom, tab_cmp, tab_ask, tab_dl = tabs
 
 # --- Overview -----------------------------------------------------
-with tab1:
-    cells = df.shape[0] * df.shape[1]
+with tab_over:
     c1, c2, c3, c4, c5 = st.columns(5)
     c1.metric("Rows", f"{info['rows']:,}")
     c2.metric("Columns", info["columns"])
@@ -489,15 +694,21 @@ with tab1:
     c4.metric("Duplicates removed", clean_report["duplicates_removed"])
     c5.metric("Completeness", f"{(1 - raw.isnull().sum().sum() / max(raw.shape[0] * raw.shape[1], 1)):.1%}")
     st.subheader("Data preview")
-    st.dataframe(df.head(20), use_container_width=True)
+    st.dataframe(dff.head(20))
+    with st.expander("Cleaning summary (before vs after)"):
+        st.dataframe(pd.DataFrame({
+            "Metric": ["Rows", "Columns", "Missing values", "Duplicate rows"],
+            "Before cleaning": [len(raw), raw.shape[1], int(raw.isnull().sum().sum()), int(raw.duplicated().sum())],
+            "After cleaning": [len(df), df.shape[1], int(df.isnull().sum().sum()), int(df.duplicated().sum())]}),
+            hide_index=True)
     st.subheader("Column details")
-    st.dataframe(pd.DataFrame({"column": df.columns, "type": df.dtypes.astype(str).values,
-                               "unique values": df.nunique().values,
-                               "missing (raw)": raw.reindex(columns=df.columns).isnull().sum().values}),
-                 use_container_width=True)
+    st.dataframe(pd.DataFrame({"column": dff.columns, "type": dff.dtypes.astype(str).values,
+                               "unique values": dff.nunique().values,
+                               "missing (raw)": raw.reindex(columns=dff.columns).isnull().sum().values}),
+                 )
 
 # --- Insights -----------------------------------------------------
-with tab2:
+with tab_ins:
     st.subheader("Automatic insights")
     cols = st.columns(len(ins["cards"]))
     for col, (label, val) in zip(cols, ins["cards"]):
@@ -505,7 +716,7 @@ with tab2:
     st.markdown("#### Key findings")
     for b in ins["bullets"]:
         st.markdown(f'<div class="insight">{html.escape(b)}</div>', unsafe_allow_html=True)
-    charts = insight_charts(ins, df, ACC)
+    charts = insight_charts(ins, dff, ACC)
     if charts:
         st.markdown("#### Charts")
         for pair in range(0, len(charts), 2):
@@ -525,52 +736,47 @@ with tab2:
             st.warning(f"AI service unavailable ({err}). The key findings above are generated offline.")
 
 # --- Statistics ---------------------------------------------------
-with tab3:
+with tab_stat:
     if info["numeric"]:
         st.subheader("Descriptive statistics")
-        st.dataframe(df[info["numeric"]].describe().T, use_container_width=True)
-        col = st.selectbox("Check outliers in column", info["numeric"])
-        out = find_outliers(df, col)
-        st.write(f"Outliers found in **{col}**: {len(out)} (IQR method)")
-        if len(out):
-            st.dataframe(out.head(20), use_container_width=True)
+        st.dataframe(dff[info["numeric"]].describe().T)
         if len(info["numeric"]) > 1:
             st.subheader("Correlation matrix")
-            st.dataframe(df[info["numeric"]].corr().round(2), use_container_width=True)
+            st.dataframe(dff[info["numeric"]].corr().round(2))
     else:
         st.warning("No numeric columns found.")
     if info["categorical"]:
         st.subheader("Most common values")
         cat = st.selectbox("Text column", info["categorical"])
-        st.dataframe(df[cat].value_counts().head(10).rename("count"), use_container_width=True)
+        st.dataframe(dff[cat].value_counts().head(10).rename("count"))
 
 # --- Visualisation ------------------------------------------------
-with tab4:
+with tab_viz:
     chart = st.selectbox("Chart type", ["Histogram", "Bar chart (category vs value)",
                                         "Line chart", "Scatter plot", "Correlation heatmap"])
     fig, ax = plt.subplots(figsize=(8, 4))
     ok = True
     if chart == "Histogram" and info["numeric"]:
         c = st.selectbox("Column", info["numeric"])
-        draw_hist(ax, df[c], f"Distribution of {c}", ACC)
+        draw_hist(ax, dff[c], f"Distribution of {c}", ACC)
     elif chart.startswith("Bar") and info["categorical"] and info["numeric"]:
         cat = st.selectbox("Category column", info["categorical"])
         val = st.selectbox("Value column", info["numeric"])
-        draw_bar(ax, df.groupby(cat)[val].sum().sort_values(ascending=False).head(15), f"Total {val} by {cat}", ACC)
+        draw_bar(ax, dff.groupby(cat)[val].sum().sort_values(ascending=False).head(15), f"Total {val} by {cat}", ACC)
     elif chart == "Line chart" and info["numeric"]:
         c = st.selectbox("Column", info["numeric"])
-        ax.plot(df[c].values, color=ACC, linewidth=1.8)
+        ax.plot(dff[c].values, color=ACC, linewidth=1.8)
         style_ax(ax, f"{c} by row")
         ax.set_xlabel("Row index")
     elif chart == "Scatter plot" and len(info["numeric"]) > 1:
         x = st.selectbox("X axis", info["numeric"])
         y = st.selectbox("Y axis", info["numeric"], index=1)
-        ax.scatter(df[x], df[y], alpha=0.6, color=ACC)
+        ax.scatter(dff[x], dff[y], alpha=0.6, color=ACC)
         style_ax(ax, f"{y} vs {x}")
         ax.set_xlabel(x)
         ax.set_ylabel(y)
     elif chart == "Correlation heatmap" and len(info["numeric"]) > 1:
-        corr = df[info["numeric"]].corr()
+        corr = dff[info["numeric"]].corr()
         im = ax.imshow(corr, cmap="coolwarm", vmin=-1, vmax=1)
         ax.set_xticks(range(len(corr)))
         ax.set_xticklabels(corr.columns, rotation=45, ha="right")
@@ -588,35 +794,189 @@ with tab4:
         st.download_button("Download chart (PNG)", png.getvalue(), file_name="chart.png", mime="image/png")
     plt.close(fig)
 
-# --- Ask AI -------------------------------------------------------
-with tab5:
-    st.subheader("Ask a question about your data")
-    st.caption("Examples: Which product has the highest sales? What is the average price?")
-    q = st.text_input("Your question")
-    if st.button("Analyse") and q.strip():
-        with st.spinner("Thinking..."):
-            answer, err = ask_ai(df, q)
-        if answer:
-            st.success(answer)
+# --- Forecast -----------------------------------------------------
+with tab_fc:
+    st.subheader("Sales forecast")
+    st.caption("A simple straight-line trend is fitted to the monthly totals and extended into the future.")
+    fdate = cols0["date"]
+    fnums = [c for c in cols0["num"]]
+    if not fdate or not fnums:
+        st.info("Forecasting needs a date column and a numeric column. This dataset does not have both.")
+    else:
+        default = fnums.index(cols0["value"]) if cols0["value"] in fnums else 0
+        fvalue = st.selectbox("Column to forecast", fnums, index=default)
+        steps = st.slider("Months to forecast", 1, 6, 3)
+        monthly, note = monthly_series(dff, fdate, fvalue)
+        if monthly is None or len(monthly) < 4:
+            st.warning("At least 4 complete months of data are needed for a forecast.")
         else:
-            st.warning(f"AI service unavailable ({err}). Using offline mode.")
-            st.info(rule_based_answer(df, q))
+            future, r2, slope = forecast_series(monthly, steps)
+            m1, m2, m3 = st.columns(3)
+            m1.metric(f"Next month ({future.index[0]:%b %Y})", f"{future.iloc[0]:,.0f}")
+            m2.metric("Trend per month", f"{slope:+,.0f}")
+            m3.metric("Fit quality (R²)", f"{r2:.2f}")
+            fig, ax = plt.subplots(figsize=(8, 4))
+            draw_forecast(ax, monthly, future, f"{fvalue}: actual and forecast", ACC)
+            fig.tight_layout()
+            st.pyplot(fig)
+            plt.close(fig)
+            st.dataframe(pd.DataFrame({"Month": [f"{d:%b %Y}" for d in future.index],
+                                       f"Forecast {fvalue}": future.round(0).values}),
+                         hide_index=True)
+            if r2 < 0.3:
+                st.warning("The trend fits the data weakly (low R²), so treat this forecast with caution.")
+            st.caption("This is a basic trend forecast and does not include seasonality. Use it as a rough guide only." + note)
+
+# --- Anomalies ----------------------------------------------------
+with tab_anom:
+    st.subheader("Anomaly detection")
+    if not cols0["num"]:
+        st.info("No numeric columns found.")
+    else:
+        default_cols = [cols0["value"]] if cols0["value"] else cols0["num"][:1]
+        acols = st.multiselect("Columns to check", cols0["num"], default=default_cols)
+        method = st.radio("Method", ["IQR", "Z-score"], horizontal=True)
+        z = st.slider("Z-score threshold", 2.0, 4.0, 3.0, 0.5) if method == "Z-score" else 3.0
+        if acols:
+            out, flags = detect_anomalies(dff, acols, method, z)
+            a1, a2 = st.columns(2)
+            a1.metric("Anomalous rows", len(out))
+            a2.metric("Share of rows", f"{len(out) / len(dff):.1%}")
+            fig, ax = plt.subplots(figsize=(8, 3.6))
+            series = dff[acols[0]].reset_index(drop=True)
+            mask = flags[acols[0]].reset_index(drop=True).values
+            ax.plot(series.index, series.values, color=ACC, linewidth=1, alpha=0.7)
+            ax.scatter(series.index[mask], series.values[mask], color="#dc2626", s=28, zorder=3, label="Anomaly")
+            style_ax(ax, f"{acols[0]} with anomalies highlighted")
+            ax.set_xlabel("Row index")
+            ax.legend(frameon=False)
+            fig.tight_layout()
+            st.pyplot(fig)
+            plt.close(fig)
+            if len(out):
+                st.dataframe(out)
+                st.download_button("Download anomalies (CSV)", out.to_csv(index=False).encode("utf-8"),
+                                   file_name="anomalies.csv", mime="text/csv")
+            else:
+                st.success("No anomalies were found with these settings.")
+        else:
+            st.info("Select at least one column to check.")
+
+# --- Compare ------------------------------------------------------
+with tab_cmp:
+    st.subheader("Compare two datasets")
+    mode = st.radio("Compare", ["First half vs second half of this file", "This file vs another file"], horizontal=True)
+    st.caption("The comparison uses the cleaned data without the sidebar filters.")
+    a = b = None
+    label_a, label_b = "A", "B"
+    if mode.startswith("First half"):
+        if cols0["date"]:
+            d = parse_dates(df[cols0["date"]])
+            mid = d.median()
+            a, b = df[d <= mid], df[d > mid]
+            label_a, label_b = f"Up to {mid:%d %b %Y}", f"After {mid:%d %b %Y}"
+        else:
+            half = len(df) // 2
+            a, b = df.iloc[:half], df.iloc[half:]
+            label_a, label_b = "First half", "Second half"
+    else:
+        file2 = st.file_uploader("Upload the second file", type=["csv", "xlsx"], key="file2")
+        if file2 is not None:
+            try:
+                raw2 = load_data(file2.getvalue(), file2.name, None)
+                b, _ = clean_data(raw2, do_dup, fill_method, [c for c in drop_cols if c in raw2.columns])
+                a, label_a, label_b = df, name, file2.name
+            except Exception as e:
+                st.error(f"Could not read the second file: {e}")
+        else:
+            st.info("Upload a second CSV or Excel file with similar columns.")
+    if a is not None and b is not None and len(a) and len(b):
+        k1, k2, k3 = st.columns(3)
+        k1.metric(f"Rows ({label_a})", f"{len(a):,}")
+        k2.metric(f"Rows ({label_b})", f"{len(b):,}")
+        k3.metric("Change in rows", f"{pct_change(len(a), len(b))}%")
+        cmp = compare_frames(a, b)
+        if len(cmp["numeric"]):
+            st.markdown("#### Numeric columns")
+            st.dataframe(cmp["numeric"], hide_index=True)
+        if cmp["cat_table"] is not None:
+            st.markdown(f"#### Total {cmp['value']} by {cmp['cat']}")
+            ct = cmp["cat_table"].head(10)
+            fig, ax = plt.subplots(figsize=(8, 4))
+            xs = np.arange(len(ct))
+            ax.bar(xs - 0.2, ct["A"].values, width=0.4, color=ACC, label=label_a)
+            ax.bar(xs + 0.2, ct["B"].values, width=0.4, color="#f59e0b", label=label_b)
+            ax.set_xticks(xs)
+            ax.set_xticklabels(ct.index.astype(str), rotation=35, ha="right")
+            style_ax(ax, f"{cmp['value']} by {cmp['cat']}")
+            ax.legend(frameon=False)
+            fig.tight_layout()
+            st.pyplot(fig)
+            plt.close(fig)
+            st.dataframe(ct.round(1))
+        if cmp["only_a"] or cmp["only_b"]:
+            st.caption(f"Only in {label_a}: {', '.join(map(str, cmp['only_a'])) or '-'}   |   "
+                       f"Only in {label_b}: {', '.join(map(str, cmp['only_b'])) or '-'}")
+
+# --- Ask AI (chat style) --------------------------------------------
+with tab_ask:
+    st.subheader("Chat with your data")
+    st.caption("Ask follow-up questions. If the AI service is unavailable, simple questions are answered offline.")
+    sig = (name, len(data), len(dff))
+    if st.session_state.get("chat_sig") != sig:
+        st.session_state["chat_sig"] = sig
+        st.session_state["chat"] = []
+    history = st.session_state["chat"]
+
+    def queue_question(text):
+        st.session_state["pending_q"] = text
+
+    examples = ["How many rows are there?"]
+    value, cat = cols0["value"], (cols0["cats"][0] if cols0["cats"] else None)
+    if value:
+        examples.insert(0, f"What is the average {value}?")
+    if value and cat:
+        examples = [f"Which {cat} has the highest total {value}?", f"Which {cat} is the weakest?"] + examples
+    st.markdown("**Try an example:**")
+    ex_cols = st.columns(len(examples))
+    for i, (col, text) in enumerate(zip(ex_cols, examples)):
+        col.button(text, key=f"ex{i}", on_click=queue_question, args=(text,))
+    with st.form("ask_form", clear_on_submit=True):
+        typed = st.text_input("Your question")
+        sent = st.form_submit_button("Analyse")
+    question = st.session_state.pop("pending_q", None) or (typed.strip() if sent and typed.strip() else None)
+    if question:
+        with st.spinner("Thinking..."):
+            answer, err = ask_ai(dff, question, history)
+        mode_label = "AI"
+        if not answer:
+            answer, mode_label = rule_based_answer(dff, question, ins), f"offline mode ({err})"
+        history.append((question, answer, mode_label))
+    if history and st.button("Clear chat"):
+        st.session_state["chat"] = []
+        st.rerun()
+    for q_, a_, m_ in reversed(history):
+        with st.chat_message("user"):
+            st.write(q_)
+        with st.chat_message("assistant"):
+            st.write(a_)
+            st.caption(f"Answered by: {m_}")
 
 # --- Download -----------------------------------------------------
-with tab6:
+with tab_dl:
     st.subheader("Download your results")
-    st.dataframe(pd.DataFrame({"Item": list(clean_report.keys()), "Value": list(clean_report.values())}),
-                 use_container_width=True, hide_index=True)
-    st.download_button("Download cleaned data (CSV)", df.to_csv(index=False).encode("utf-8"),
+    st.dataframe(pd.DataFrame({"Item": list(clean_report.keys()), "Value": [str(v) for v in clean_report.values()]}),
+                 hide_index=True)
+    st.download_button("Download cleaned data (CSV)", dff.to_csv(index=False).encode("utf-8"),
                        file_name="cleaned_data.csv", mime="text/csv")
     st.markdown("#### Analysis report")
     st.caption("Creates a PDF report (summary, insights, statistics, charts) and an Excel workbook.")
-    signature = (name, len(data), accent_name, do_dup, do_fill)
+    signature = (name, sheet, accent_name, int(pd.util.hash_pandas_object(dff, index=True).sum()))
     if st.button("Generate PDF and Excel report"):
         with st.spinner("Building report..."):
             st.session_state["report_files"] = {
-                "pdf": build_pdf(df, ins, info, clean_report, ACC),
-                "xlsx": build_excel(df, ins, clean_report), "sig": signature}
+                "pdf": build_pdf(dff, ins, info, clean_report, ACC),
+                "xlsx": build_excel(dff, ins, clean_report), "sig": signature}
     files = st.session_state.get("report_files")
     if files and files["sig"] == signature:
         d1, d2 = st.columns(2)
