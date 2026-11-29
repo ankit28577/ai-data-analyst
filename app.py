@@ -454,6 +454,330 @@ def build_pdf(df, ins, info, report, accent):
     return buf.getvalue()
 
 
+
+# ------------------------------------------------------------------
+# Export: PowerPoint presentation
+# ------------------------------------------------------------------
+def build_recommendations(ins, n_anomalies, future):
+    """Simple rule-based suggestions that go on the last content slide."""
+    recs = []
+    value = ins["cols"]["value"]
+    for cat, g in list(ins["tables"].items())[:1]:
+        total = g.sum()
+        if value and len(g) > 1 and total > 0:
+            recs.append(f"Prioritise {g.index[0]}: it brings {g.iloc[0] / total:.0%} of total {value}.")
+            recs.append(f"Review why {g.index[-1]} is the weakest {cat} (price, stock, demand or marketing).")
+    if ins["trend"] is not None and len(ins["trend"]) >= 3:
+        half = len(ins["trend"]) // 2
+        if ins["trend"].iloc[-half:].mean() < ins["trend"].iloc[:half].mean():
+            recs.append(f"Investigate the recent fall in monthly {value}: check promotions, seasonality and stock.")
+        else:
+            recs.append(f"Keep up the current momentum in monthly {value} and look for new growth areas.")
+    if future is not None:
+        recs.append(f"Plan for about {future.iloc[0]:,.0f} next month if the trend continues (rough estimate).")
+    if n_anomalies:
+        recs.append(f"Check the {n_anomalies} unusual records for data-entry errors before reporting totals.")
+    recs.append("Confirm these findings with business knowledge before taking decisions.")
+    return recs[:6]
+
+
+def build_pptx(df, ins, info, report, accent, title, presenter, source_name):
+    """Create a presentation (native charts + speaker notes) from the analysis."""
+    from pptx import Presentation
+    from pptx.util import Inches, Pt
+    from pptx.dml.color import RGBColor
+    from pptx.chart.data import CategoryChartData
+    from pptx.enum.chart import XL_CHART_TYPE, XL_LABEL_POSITION, XL_MARKER_STYLE, XL_LEGEND_POSITION
+    from pptx.enum.dml import MSO_LINE
+    from pptx.enum.text import PP_ALIGN, MSO_ANCHOR
+    from pptx.enum.shapes import MSO_SHAPE
+    from pptx.oxml.xmlchemy import OxmlElement
+
+    def rgb(h):
+        h = h.lstrip("#")
+        return RGBColor(int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
+
+    ACC, DARK, GREY, LIGHT, WHITE = rgb(accent), rgb("1F2937"), rgb("6B7280"), rgb("F3F4F6"), rgb("FFFFFF")
+    prs = Presentation()
+    prs.slide_width, prs.slide_height = Inches(13.333), Inches(7.5)
+    prs.core_properties.title = title
+    prs.core_properties.author = presenter
+    layout = prs.slide_layouts[5]  # "Title Only"
+    state = {"n": 0}
+    value, cols = ins["cols"]["value"], ins["cols"]
+
+    def textbox(slide, x, y, w, h, paras, size=16, bold=False, color=DARK, align=PP_ALIGN.LEFT,
+                anchor=MSO_ANCHOR.TOP, bullets=False):
+        box = slide.shapes.add_textbox(Inches(x), Inches(y), Inches(w), Inches(h))
+        tf = box.text_frame
+        tf.word_wrap = True
+        tf.vertical_anchor = anchor
+        tf.margin_left = tf.margin_right = Inches(0.05)
+        for i, text in enumerate(paras if isinstance(paras, list) else [paras]):
+            p = tf.paragraphs[0] if i == 0 else tf.add_paragraph()
+            p.alignment = align
+            p.space_after = Pt(8)
+            r = p.add_run()
+            r.text = text
+            r.font.size, r.font.bold, r.font.color.rgb = Pt(size), bold, color
+            if bullets:
+                pPr = p._p.get_or_add_pPr()
+                pPr.set("marL", "285750")
+                pPr.set("indent", "-285750")
+                bu = OxmlElement("a:buChar")
+                bu.set("char", "•")
+                pPr.append(bu)
+        return box
+
+    def card(slide, x, y, w, h, fill=LIGHT):
+        shp = slide.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, Inches(x), Inches(y), Inches(w), Inches(h))
+        shp.adjustments[0] = 0.06
+        shp.fill.solid()
+        shp.fill.fore_color.rgb = fill
+        shp.line.fill.background()
+        shp.shadow.inherit = False
+        return shp
+
+    def new_slide(slide_title, notes=""):
+        slide = prs.slides.add_slide(layout)
+        state["n"] += 1
+        t = slide.shapes.title
+        t.left, t.top, t.width, t.height = Inches(0.6), Inches(0.4), Inches(12.1), Inches(0.9)
+        t.text_frame.text = slide_title
+        t.text_frame.vertical_anchor = MSO_ANCHOR.MIDDLE
+        p = t.text_frame.paragraphs[0]
+        p.alignment = PP_ALIGN.LEFT
+        p.runs[0].font.size, p.runs[0].font.bold, p.runs[0].font.color.rgb = Pt(30), True, DARK
+        textbox(slide, 0.6, 7.0, 8, 0.3, f"DataMind AI  |  {source_name}", 10, color=GREY)
+        textbox(slide, 11.7, 7.0, 1.0, 0.3, str(state["n"] + 1), 10, color=GREY, align=PP_ALIGN.RIGHT)
+        if notes:
+            slide.notes_slide.notes_text_frame.text = notes
+        return slide
+
+    def style_chart(chart, legend=False):
+        chart.has_title = False
+        chart.has_legend = legend
+        if legend:
+            chart.legend.position = XL_LEGEND_POSITION.BOTTOM
+            chart.legend.include_in_layout = False
+            chart.legend.font.size = Pt(12)
+        chart.font.size = Pt(12)
+        chart.font.color.rgb = DARK
+        va, ca = chart.value_axis, chart.category_axis
+        va.has_major_gridlines = True
+        va.major_gridlines.format.line.color.rgb = rgb("E5E7EB")
+        va.tick_labels.number_format = "#,##0"
+        va.tick_labels.number_format_is_linked = False
+        va.format.line.fill.background()
+        ca.has_major_gridlines = False
+        ca.format.line.color.rgb = rgb("9CA3AF")
+
+    def add_bar(slide, x, y, w, h, cats, vals):
+        cd = CategoryChartData()
+        cd.categories = [str(c) for c in cats]
+        cd.add_series(value or "Count", [float(v) for v in vals])
+        chart = slide.shapes.add_chart(XL_CHART_TYPE.COLUMN_CLUSTERED, Inches(x), Inches(y), Inches(w), Inches(h), cd).chart
+        style_chart(chart)
+        plot = chart.plots[0]
+        plot.gap_width = 60
+        plot.has_data_labels = True
+        plot.data_labels.number_format = "#,##0"
+        plot.data_labels.number_format_is_linked = False
+        plot.data_labels.position = XL_LABEL_POSITION.OUTSIDE_END
+        plot.data_labels.font.size = Pt(11)
+        plot.series[0].format.fill.solid()
+        plot.series[0].format.fill.fore_color.rgb = ACC
+
+    def add_lines(slide, x, y, w, h, cats, series_list, legend=False):
+        cd = CategoryChartData()
+        cd.categories = cats
+        for nm, vals in series_list:
+            cd.add_series(nm, vals)
+        chart = slide.shapes.add_chart(XL_CHART_TYPE.LINE_MARKERS, Inches(x), Inches(y), Inches(w), Inches(h), cd).chart
+        style_chart(chart, legend)
+        for i, s_ in enumerate(chart.plots[0].series):
+            colour = ACC if i == 0 else rgb("DC2626")
+            s_.smooth = False
+            s_.format.line.color.rgb = colour
+            s_.format.line.width = Pt(3)
+            if i == 1:
+                s_.format.line.dash_style = MSO_LINE.DASH
+            s_.marker.style = XL_MARKER_STYLE.CIRCLE
+            s_.marker.size = 8
+            s_.marker.format.fill.solid()
+            s_.marker.format.fill.fore_color.rgb = colour
+            s_.marker.format.line.color.rgb = colour
+
+    def commentary(slide, heading, points, x=9.0, w=3.7):
+        card(slide, x, 1.6, w, 5.1)
+        textbox(slide, x + 0.2, 1.75, w - 0.4, 0.5, heading, 16, True, ACC)
+        textbox(slide, x + 0.2, 2.35, w - 0.4, 4.2, points, 14, bullets=True)
+
+    # ---- 1. Title slide ----
+    slide = prs.slides.add_slide(layout)
+    bg = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, 0, 0, prs.slide_width, prs.slide_height)
+    bg.fill.solid()
+    bg.fill.fore_color.rgb = ACC
+    bg.line.fill.background()
+    slide.shapes._spTree.remove(bg._element)
+    slide.shapes._spTree.insert(2, bg._element)
+    t = slide.shapes.title
+    t.left, t.top, t.width, t.height = Inches(0.9), Inches(2.3), Inches(11.5), Inches(1.5)
+    t.text_frame.text = title
+    t.text_frame.vertical_anchor = MSO_ANCHOR.BOTTOM
+    t.text_frame.paragraphs[0].alignment = PP_ALIGN.LEFT
+    f = t.text_frame.paragraphs[0].runs[0].font
+    f.size, f.bold, f.color.rgb = Pt(44), True, WHITE
+    textbox(slide, 0.9, 3.95, 11.5, 0.6, f"Analysis of {source_name}", 22, color=WHITE)
+    textbox(slide, 0.9, 5.6, 11.5, 0.5, f"Presented by {presenter}   |   {pd.Timestamp.today():%d %B %Y}", 16, color=WHITE)
+    slide.notes_slide.notes_text_frame.text = (
+        f"Introduce yourself and the topic. This presentation summarises the analysis of {source_name}, "
+        "created with the DataMind AI data analyst application.")
+
+    # ---- 2. Dataset overview ----
+    slide = new_slide("Dataset overview", "Explain what data was analysed: how many records and columns, and what period it covers.")
+    kpis = [("Records", f"{info['rows']:,}"), ("Columns", str(info["columns"])),
+            ("Numeric columns", str(len(info["numeric"]))), ("Text columns", str(len(info["categorical"])))]
+    for i, (label, val) in enumerate(kpis):
+        x = 0.6 + i * 3.1
+        card(slide, x, 1.6, 2.9, 1.7)
+        textbox(slide, x + 0.15, 1.75, 2.6, 0.9, val, 36, True, ACC, PP_ALIGN.CENTER, MSO_ANCHOR.MIDDLE)
+        textbox(slide, x + 0.15, 2.65, 2.6, 0.5, label, 14, color=GREY, align=PP_ALIGN.CENTER)
+    lines = ["Columns: " + ", ".join(map(str, df.columns[:12])) + (" ..." if df.shape[1] > 12 else "")]
+    if cols["date"]:
+        d = parse_dates(df[cols["date"]]).dropna()
+        if len(d):
+            lines.append(f"Period covered: {d.min():%d %b %Y} to {d.max():%d %b %Y}")
+    if value:
+        lines.append(f"Main measure analysed: {value}")
+    lines.append(f"Data cleaning: {report['duplicates_removed']} duplicate rows removed, {report['missing_found']} missing values handled")
+    textbox(slide, 0.6, 3.8, 12.1, 3.0, lines, 18, bullets=True)
+
+    # ---- 3. Key findings ----
+    slide = new_slide("Key findings", "Read each finding aloud and explain it in your own words. These are generated automatically from the data.")
+    textbox(slide, 0.6, 1.6, 12.1, 5.2, ins["bullets"][:-1][:6], 18, bullets=True)
+
+    # ---- 4/5. Category charts ----
+    for cat, g in list(ins["tables"].items())[:2]:
+        g = g.head(10)
+        total = float(ins["tables"][cat].sum())
+        label = f"{value} by {cat}" if value else f"Records by {cat}"
+        slide = new_slide(label, f"Point out the top and the lowest {cat} and what the difference may mean for the business.")
+        add_bar(slide, 0.6, 1.6, 8.2, 5.2, g.index, g.values)
+        pts = [f"Top {cat}: {g.index[0]} ({g.iloc[0]:,.0f})"]
+        if len(ins["tables"][cat]) > 1:
+            low = ins["tables"][cat]
+            pts.append(f"Lowest {cat}: {low.index[-1]} ({low.iloc[-1]:,.0f})")
+        if total > 0:
+            pts.append(f"{g.index[0]} contributes {g.iloc[0] / total:.0%} of the total")
+        commentary(slide, "What this shows", pts)
+
+    # ---- 6. Trend ----
+    future = None
+    if ins["trend"] is not None:
+        tr = ins["trend"]
+        slide = new_slide(f"Monthly {value} trend", "Describe how the measure moves over time. Mention the best and the weakest month.")
+        add_lines(slide, 0.6, 1.6, 8.2, 5.2, [f"{d:%b %Y}" for d in tr.index], [(value, [float(v) for v in tr.values])])
+        pts = [f"Best month: {tr.idxmax():%b %Y} ({tr.max():,.0f})", f"Weakest month: {tr.idxmin():%b %Y} ({tr.min():,.0f})",
+               f"Average per month: {tr.mean():,.0f}"]
+        commentary(slide, "What this shows", pts)
+        # ---- 7. Forecast ----
+        if len(tr) >= 4:
+            future, r2, slope = forecast_series(tr, 3)
+            slide = new_slide(f"{value} forecast (next 3 months)",
+                              "Explain that this is a simple straight-line trend, not a guarantee. Mention the fit quality.")
+            n = len(tr)
+            labels = [f"{d:%b %Y}" for d in list(tr.index) + list(future.index)]
+            actual = [float(v) for v in tr.values] + [None] * len(future)
+            fc = [None] * (n - 1) + [float(tr.values[-1])] + [float(v) for v in future.values]
+            add_lines(slide, 0.6, 1.6, 8.2, 5.2, labels, [("Actual", actual), ("Forecast", fc)], legend=True)
+            commentary(slide, "What this shows", [f"Next month: about {future.iloc[0]:,.0f}",
+                                                  f"Trend: {slope:+,.0f} per month", f"Fit quality (R²): {r2:.2f}",
+                                                  "Rough estimate based on past trend only"])
+
+    # ---- 8. Anomalies ----
+    n_anom = 0
+    if value:
+        out, _ = detect_anomalies(df, [value])
+        n_anom = len(out)
+        slide = new_slide("Unusual records (anomalies)", "Explain that unusual values may be genuine big orders or data-entry errors, so they should be checked.")
+        textbox(slide, 0.6, 1.5, 12.1, 0.6, f"{n_anom} unusual {value} values were found using the IQR method ({n_anom / len(df):.1%} of rows).", 18)
+        if n_anom:
+            top = out.sort_values(value, ascending=False).head(5)
+            show = ["flagged_columns"] + [c for c in df.columns[:4]]
+            rows, ncol = len(top) + 1, len(show)
+            tbl = slide.shapes.add_table(rows, ncol, Inches(0.6), Inches(2.4), Inches(12.1), Inches(0.5 * rows)).table
+            for j, c in enumerate(show):
+                cell = tbl.cell(0, j)
+                cell.text = "Flagged in" if c == "flagged_columns" else str(c)
+                cell.fill.solid()
+                cell.fill.fore_color.rgb = ACC
+                cell.text_frame.paragraphs[0].runs[0].font.size = Pt(14)
+                cell.text_frame.paragraphs[0].runs[0].font.bold = True
+                cell.text_frame.paragraphs[0].runs[0].font.color.rgb = WHITE
+            for i, (_, row) in enumerate(top.iterrows(), 1):
+                for j, c in enumerate(show):
+                    cell = tbl.cell(i, j)
+                    cell.text = str(row[c])
+                    cell.fill.solid()
+                    cell.fill.fore_color.rgb = LIGHT if i % 2 else WHITE
+                    run = cell.text_frame.paragraphs[0].runs[0]
+                    run.font.size, run.font.color.rgb = Pt(13), DARK
+            textbox(slide, 0.6, 2.6 + 0.5 * rows, 12.1, 0.5, "Showing the five highest unusual records.", 12, color=GREY)
+
+    # ---- 9. Data quality ----
+    slide = new_slide("Data quality and cleaning", "Explain what was done to prepare the data before the analysis.")
+    items = [("Rows before cleaning", report["rows_before"]), ("Columns dropped", report["columns_dropped"]),
+             ("Duplicate rows removed", report["duplicates_removed"]), ("Missing values found", report["missing_found"]),
+             ("Missing-value method", report["missing_method"]), ("Rows after cleaning", report["rows_after"]),
+             ("Rows used in this analysis", len(df))]
+    tbl = slide.shapes.add_table(len(items) + 1, 2, Inches(0.6), Inches(1.6), Inches(8.2), Inches(0.5 * (len(items) + 1))).table
+    tbl.columns[0].width, tbl.columns[1].width = Inches(4.7), Inches(3.5)
+    for j, h in enumerate(["Step", "Result"]):
+        cell = tbl.cell(0, j)
+        cell.text = h
+        cell.fill.solid()
+        cell.fill.fore_color.rgb = ACC
+        r_ = cell.text_frame.paragraphs[0].runs[0]
+        r_.font.size, r_.font.bold, r_.font.color.rgb = Pt(14), True, WHITE
+    for i, (k, v) in enumerate(items, 1):
+        for j, txt in enumerate([k, f"{v:,}" if isinstance(v, (int, np.integer)) else str(v)]):
+            cell = tbl.cell(i, j)
+            cell.text = txt
+            cell.fill.solid()
+            cell.fill.fore_color.rgb = LIGHT if i % 2 else WHITE
+            r_ = cell.text_frame.paragraphs[0].runs[0]
+            r_.font.size, r_.font.color.rgb = Pt(14), DARK
+    commentary(slide, "Why it matters", ["Clean data gives reliable totals and averages",
+                                         "Duplicates can inflate sales figures", "Missing values can hide real patterns"])
+
+    # ---- 10. Recommendations ----
+    slide = new_slide("Suggested actions", "These suggestions are generated by simple rules from the findings. Review them and adapt them to the business situation.")
+    textbox(slide, 0.6, 1.6, 12.1, 4.6, build_recommendations(ins, n_anom, future), 20, bullets=True)
+    textbox(slide, 0.6, 6.4, 12.1, 0.4, "Auto-generated from the data. Please review before presenting.", 12, color=GREY)
+
+    # ---- 11. Closing ----
+    slide = prs.slides.add_slide(layout)
+    bg = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, 0, 0, prs.slide_width, prs.slide_height)
+    bg.fill.solid()
+    bg.fill.fore_color.rgb = ACC
+    bg.line.fill.background()
+    slide.shapes._spTree.remove(bg._element)
+    slide.shapes._spTree.insert(2, bg._element)
+    t = slide.shapes.title
+    t.left, t.top, t.width, t.height = Inches(0.9), Inches(2.6), Inches(11.5), Inches(1.4)
+    t.text_frame.text = "Thank you"
+    t.text_frame.paragraphs[0].alignment = PP_ALIGN.LEFT
+    f = t.text_frame.paragraphs[0].runs[0].font
+    f.size, f.bold, f.color.rgb = Pt(48), True, WHITE
+    textbox(slide, 0.9, 4.1, 11.5, 0.6, "Questions and discussion", 22, color=WHITE)
+    slide.notes_slide.notes_text_frame.text = "Invite questions. Be ready to explain how the data was cleaned and how the forecast works."
+
+    buf = io.BytesIO()
+    prs.save(buf)
+    return buf.getvalue()
+
+
 # ------------------------------------------------------------------
 # AI question answering
 # ------------------------------------------------------------------
@@ -983,3 +1307,22 @@ with tab_dl:
         d1.download_button("Download PDF report", files["pdf"], file_name="analysis_report.pdf", mime="application/pdf")
         d2.download_button("Download Excel report", files["xlsx"], file_name="analysis_report.xlsx",
                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+    st.markdown("#### PowerPoint presentation")
+    st.caption("Creates a ready-to-present deck with charts and speaker notes, like a data analyst would prepare for a meeting.")
+    p1, p2 = st.columns(2)
+    deck_title = p1.text_input("Presentation title", value="Data Analysis Report")
+    presenter = p2.text_input("Presented by", value=user if user != "guest" else "Data Analyst")
+    pptx_sig = signature + (deck_title, presenter)
+    if st.button("Generate PowerPoint"):
+        try:
+            with st.spinner("Building presentation..."):
+                st.session_state["pptx_file"] = {
+                    "data": build_pptx(dff, ins, info, clean_report, ACC, deck_title or "Data Analysis Report",
+                                       presenter or "Data Analyst", name), "sig": pptx_sig}
+        except ImportError:
+            st.error("The python-pptx library is not installed. Add 'python-pptx' to requirements.txt.")
+    deck = st.session_state.get("pptx_file")
+    if deck and deck["sig"] == pptx_sig:
+        st.download_button("Download PowerPoint (.pptx)", deck["data"], file_name="data_analysis_presentation.pptx",
+                           mime="application/vnd.openxmlformats-officedocument.presentationml.presentation")
