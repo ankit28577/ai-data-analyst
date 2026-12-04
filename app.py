@@ -925,6 +925,8 @@ with st.sidebar:
         if st.button("Log out"):
             st.session_state.pop("user", None)
             st.rerun()
+    app_mode = st.radio("App mode", ["General analysis", "Student analytics", "Network & services (ERNET)"],
+                        help="Student analytics: results, toppers, attendance. Network & services: domains, uptime, tickets, trends.")
     st.header("1. Upload data")
     file = st.file_uploader("Choose a CSV or Excel file", type=["csv", "xlsx"])
     data, name, sheet = None, None, None
@@ -964,6 +966,24 @@ try:
     raw = load_data(data, name, sheet)
 except Exception as e:
     st.error(f"Could not read this file: {e}")
+    st.stop()
+
+if app_mode == "Student analytics":
+    try:
+        import students
+    except ImportError:
+        st.error("students.py was not found. Upload students.py to the same GitHub folder as app.py.")
+        st.stop()
+    students.render(raw, name, call_llm, ACC, user)
+    st.stop()
+
+if app_mode == "Network & services (ERNET)":
+    try:
+        import ernet
+    except ImportError:
+        st.error("ernet.py was not found. Upload ernet.py to the same GitHub folder as app.py.")
+        st.stop()
+    ernet.render(raw, name, call_llm, ACC, user)
     st.stop()
 
 with st.sidebar:
